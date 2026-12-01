@@ -1,22 +1,23 @@
 /**
- * TheFire — Real-time GPU Eulerian Fluid & 1/f Pink-Noise Bonfire Simulation
+ * TheFire — Real-time GPU Eulerian Fluid & Physically-Based Optical Scattering Bonfire
  *
- * Physics & visual features:
- *   - Human-scale campfire convection with fast, nimble flame turnover
- *   - True 7-octave 1/f pink noise (1/fゆらぎ) driving fuel jets, breeze, & brightness
- *   - Wide-range dynamic Time Scale (0.05x slow-mo to 8.0x rapid crackle) with adaptive substepping
- *   - Smooth 3D-like Camera Distance dolly (0.25m close-up to 4.0m distant hearth)
- *   - WebGL2 / WebGL1 Navier-Stokes fluid solver (buoyancy, entrainment, vorticity confinement,
- *     warm-started Jacobi pressure projection, Clamped MacCormack advection, combustion & T^3 cooling)
- *     with automatic procedural fallback for legacy mobile GPUs
+ * Physics & lighting pipeline:
+ *   - Human-scale campfire convection (WebGL2 / WebGL1 Navier-Stokes fluid solver:
+ *     buoyancy, entrainment, vorticity confinement, warm-started Jacobi pressure projection,
+ *     Clamped MacCormack advection, exothermic combustion, & T^3 radiative cooling)
+ *   - 7-octave 1/f pink noise (1/fゆらぎ) physically driving wood-gas pyrolysis jets & breeze
+ *   - ZERO fake circular background glow: all ambient air & fog illumination is computed
+ *     physically via a 4-level separable HDR optical scattering pyramid directly from the
+ *     real-time emitted flame & glowing ember radiance
+ *   - Wide dynamic Time Scale (0.05x .. 8.0x) with adaptive substepping
+ *   - Smooth Camera Distance dolly (0.25m .. 4.00m) + rising physical sparks
  */
 (function (global) {
   'use strict';
 
   /**
    * Multi-octave smooth 1/f (pink) noise generator.
-   * Combines 7 octave bands (0.25 Hz .. 16 Hz) weighted by 1 / sqrt(f)
-   * so power spectral density follows S(f) ~ 1/f.
+   * Power spectral density follows S(f) ~ 1/f across 7 octaves.
    */
   class PinkNoise1D {
     constructor(baseFreq = 0.28, octaves = 7) {
@@ -30,7 +31,7 @@
 
       for (let i = 0; i < octaves; i++) {
         const f = baseFreq * Math.pow(2, i);
-        const a = 1.0 / Math.sqrt(Math.pow(2, i)); // S(f) ~ a^2 / df ~ 1/f
+        const a = 1.0 / Math.sqrt(Math.pow(2, i));
         this.freqs.push(f);
         this.amps.push(a);
         this.phases.push(Math.random());
@@ -53,7 +54,6 @@
           this.next[i] = Math.random();
         }
         this.phases[i] = p;
-        // Smooth Hermite interpolation between random octave knots
         const u = p * p * (3.0 - 2.0 * p);
         sum += (this.prev[i] + (this.next[i] - this.prev[i]) * u) * this.amps[i];
       }
@@ -114,6 +114,8 @@
     uniform float uBaseY;
     uniform vec4 uJetNoise;
     uniform float uJetCenter;
+    uniform float uFuelSwing;
+    uniform float uJetVariance;
     uniform vec2 uTouchPos;
     uniform vec2 uTouchVel;
     uniform float uTouchActive;
@@ -127,46 +129,43 @@
       float ax = abs(nx);
 
       if (uIntensity > 0.002 && ax < 1.25 && vUv.y < uBaseY + 0.18) {
-        // Campfire footprint scales naturally from tiny ember core (0.32) to roaring hearth (1.08)
         float widthScale = mix(0.32, 1.05, clamp(uIntensity, 0.0, 1.35) / 1.35);
         float sx = nx / widthScale;
 
-        // Compact human-scale firewood mound profile
         float moundTop = uBaseY + 0.038 * exp(-sx * sx * 1.9) * mix(0.55, 1.25, min(uIntensity, 1.4));
         float moundBot = uBaseY - 0.015;
 
         float vertMask = smoothstep(moundBot - 0.012, moundBot + 0.018, vUv.y)
                        * smoothstep(moundTop + 0.026, moundTop - 0.008, vUv.y);
 
-        // Five lively, nimble wood-gap flame tongues modulated by 1/f pink noise
+        // Five nimble wood-gap pyrolysis jets driven by live 1/f pink noise
         float s1 = sx + 0.66 + (uJetNoise.x - 0.5) * 0.16;
         float s2 = sx + 0.31 + (uJetNoise.y - 0.5) * 0.18;
         float s3 = sx + 0.00 + (uJetCenter  - 0.5) * 0.16;
         float s4 = sx - 0.30 + (uJetNoise.z - 0.5) * 0.18;
         float s5 = sx - 0.64 + (uJetNoise.w - 0.5) * 0.16;
 
-        // Sharp, distinct flame-lick widths so tongues dance independently instead of merging into a huge pillar
-        float f1 = smoothstep(0.18, 0.85, uJetNoise.x);
-        float f2 = smoothstep(0.14, 0.86, uJetNoise.y);
-        float f3 = smoothstep(0.12, 0.84, uJetCenter);
-        float f4 = smoothstep(0.14, 0.86, uJetNoise.z);
-        float f5 = smoothstep(0.18, 0.85, uJetNoise.w);
+        float f1 = mix(0.58, smoothstep(0.16, 0.86, uJetNoise.x), uJetVariance);
+        float f2 = mix(0.62, smoothstep(0.12, 0.88, uJetNoise.y), uJetVariance);
+        float f3 = mix(0.66, smoothstep(0.10, 0.86, uJetCenter),  uJetVariance);
+        float f4 = mix(0.62, smoothstep(0.12, 0.88, uJetNoise.z), uJetVariance);
+        float f5 = mix(0.58, smoothstep(0.16, 0.86, uJetNoise.w), uJetVariance);
 
-        float j1 = exp(-s1 * s1 * 26.0) * (0.20 + 1.05 * f1);
-        float j2 = exp(-s2 * s2 * 22.0) * (0.30 + 1.15 * f2);
-        float j3 = exp(-s3 * s3 * 19.0) * (0.42 + 1.20 * f3);
-        float j4 = exp(-s4 * s4 * 22.0) * (0.30 + 1.15 * f4);
-        float j5 = exp(-s5 * s5 * 26.0) * (0.20 + 1.05 * f5);
+        float j1 = exp(-s1 * s1 * 26.0) * (0.18 + 1.08 * f1);
+        float j2 = exp(-s2 * s2 * 22.0) * (0.26 + 1.18 * f2);
+        float j3 = exp(-s3 * s3 * 19.0) * (0.34 + 1.24 * f3);
+        float j4 = exp(-s4 * s4 * 22.0) * (0.26 + 1.18 * f4);
+        float j5 = exp(-s5 * s5 * 26.0) * (0.18 + 1.08 * f5);
 
         float baseHearth = exp(-sx * sx * 3.4) * 0.24;
         float jets = baseHearth + j1 * 0.68 + j2 * 1.02 + j3 * 1.15 + j4 * 1.00 + j5 * 0.68;
 
-        // Fine quick pyrolysis pockets from burning bark & wood grain
         float n1 = fbm(vec2(sx * 6.0, vUv.y * 18.0 - uTime * 5.2));
         float n2 = vnoise(vec2(sx * 13.0 + uTime * 2.1, vUv.y * 26.0 - uTime * 8.4));
         float turb = clamp((n1 * 0.60 + n2 * 0.55) * 1.45, 0.08, 1.55);
 
-        float emit = vertMask * jets * turb * smoothstep(1.15, 0.78, abs(sx));
+        // uFuelSwing modulates physical wood-gas emission in lockstep with [minBrightness, maxBrightness]
+        float emit = vertMask * jets * turb * smoothstep(1.15, 0.78, abs(sx)) * uFuelSwing;
         float power = pow(clamp(uIntensity, 0.0, 1.5), 0.86);
 
         float fuelAdd = emit * power * 5.2 * uDt;
@@ -176,7 +175,6 @@
         st.g = min(1.55, st.g + fuelAdd);
       }
 
-      // Gentle spark of heat when user stirs the fire
       if (uTouchActive > 0.5 && uIntensity > 0.02) {
         vec2 diff = vUv - uTouchPos;
         diff.x *= uAspect;
@@ -191,7 +189,7 @@
     }
   `;
 
-  // 2. Buoyancy, nimble micro-drafts, 1/f breeze gusts, and touch momentum
+  // 2. Buoyancy, entrainment, 1/f breeze, & touch momentum
   const BUOYANCY_FRAG = `
     precision highp float;
     varying vec2 vUv;
@@ -218,25 +216,20 @@
       float fuel = st.g;
       float smoke = st.b;
 
-      // Brisk small-scale thermal buoyancy
       float lift = (temp * 1.15 + fuel * 0.58 - smoke * 0.05) * uBuoyancy;
       vel.y += lift * uDt;
 
-      // Gentle campfire entrainment pulls outer flame smoothly inward to pointed dancing tips
       float nx = (vUv.x - 0.5) / uFireHalfW;
       float pinchZone = smoothstep(0.50, 0.04, vUv.y) * smoothstep(2.0, 0.28, abs(nx));
       vel.x -= sign(nx) * min(abs(nx), 1.0) * pinchZone * uBuoyancy * 0.14 * (0.30 + 0.70 * min(uIntensity, 1.3)) * uDt;
 
-      // Live 1/f pink-noise evening breeze + nimble local air eddies
       float heightFactor = smoothstep(uBaseY, 0.65, vUv.y);
       float lateralNoise = (vnoise(vec2(vUv.x * 8.5, vUv.y * 9.5 - uTime * 4.2)) - 0.5) * 2.0;
       vel.x += (uBreeze * 0.52 * heightFactor + lateralNoise * 0.68 * (0.16 + temp)) * uBuoyancy * uDt;
 
-      // Local updraft inside log crevices
       float corePush = exp(-nx * nx * 3.0) * smoothstep(uBaseY + 0.10, uBaseY, vUv.y) * smoothstep(uBaseY - 0.025, uBaseY + 0.01, vUv.y);
       vel.y += corePush * uBuoyancy * 0.48 * min(uIntensity, 1.35) * uDt;
 
-      // User touch / swipe interaction
       if (uTouchActive > 0.5) {
         vec2 diff = vUv - uTouchPos;
         diff.x *= uAspect;
@@ -245,7 +238,6 @@
         vel += uTouchVel * w;
       }
 
-      // Slightly higher viscous air drag keeps campfire nimble instead of giant inertial plumes
       vel *= exp(-0.85 * uDt);
       float maxSpd = uBuoyancy * 2.0;
       float spd = length(vel);
@@ -261,7 +253,7 @@
     }
   `;
 
-  // 3. Curl (vorticity)
+  // 3. Curl
   const CURL_FRAG = `
     precision highp float;
     varying vec2 vUv;
@@ -278,7 +270,7 @@
     }
   `;
 
-  // 4. Vorticity confinement (carves quick, nimble licking flame tips)
+  // 4. Vorticity confinement
   const VORTICITY_FRAG = `
     precision highp float;
     varying vec2 vUv;
@@ -333,7 +325,7 @@
     }
   `;
 
-  // 6. Pressure warm-start scale
+  // 6. Scale/warm-start
   const CLEAR_SCALE_FRAG = `
     precision highp float;
     varying vec2 vUv;
@@ -456,7 +448,7 @@
     }
   `;
 
-  // 10. Crisp Campfire Combustion & Short-Timescale Radiative Cooling
+  // 10. Crisp Campfire Combustion & Radiative Cooling
   const COMBUSTION_FRAG = `
     precision highp float;
     varying vec2 vUv;
@@ -470,40 +462,37 @@
       float fuel = st.g;
       float smoke = st.b;
 
-      // Rapid wood-gas combustion creates lively, short-lived campfire licks
       float ignition = smoothstep(0.04, 0.28, temp + 0.14);
       float burn = min(fuel, fuel * 5.6 * uDt) * ignition;
       fuel -= burn;
       temp += burn * 1.42;
-      smoke = min(0.85, smoke + burn * 0.18);
+      smoke = min(0.85, smoke + burn * 0.20);
 
-      // Faster convective + radiative cooling keeps flames human-scaled & sharply pointed
       float coolRate = uCooling * (0.95 * temp + 2.25 * temp * temp * temp);
       temp = max(0.0, temp - coolRate * uDt);
 
       float topFade = smoothstep(1.0, 0.86, vUv.y);
       temp *= mix(0.82, 1.0, topFade);
       fuel *= exp(-1.65 * uDt) * mix(0.82, 1.0, topFade);
-      smoke *= exp(-1.95 * uDt) * mix(0.80, 1.0, topFade);
+      smoke *= exp(-1.85 * uDt) * mix(0.80, 1.0, topFade);
 
       gl_FragColor = vec4(temp, fuel, smoke, 1.0);
     }
   `;
 
-  // Shared rendering helpers
+  // Shared physical blackbody emission & firewood log evaluation
   const RENDER_HELPERS_GLSL = `
     vec3 acesToneMap(vec3 x) {
       return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
     }
 
-    // Crisp wood-campfire blackbody radiance (clean golden-orange licks, minimal murky brown)
     vec3 naturalFireRamp(float t) {
       vec3 c0 = vec3(0.0);
-      vec3 c1 = vec3(0.62, 0.025, 0.001); // translucent crimson tip
-      vec3 c2 = vec3(1.85, 0.28, 0.006);  // vivid wood-flame orange-red
-      vec3 c3 = vec3(3.15, 1.08, 0.07);   // warm campfire amber-orange
-      vec3 c4 = vec3(4.55, 2.72, 0.50);   // bright golden flame
-      vec3 c5 = vec3(6.40, 5.35, 3.05);   // incandescent cream-white core
+      vec3 c1 = vec3(0.62, 0.025, 0.001);
+      vec3 c2 = vec3(1.85, 0.28, 0.006);
+      vec3 c3 = vec3(3.15, 1.08, 0.07);
+      vec3 c4 = vec3(4.55, 2.72, 0.50);
+      vec3 c5 = vec3(6.40, 5.35, 3.05);
 
       vec3 col = mix(c0, c1, smoothstep(0.11, 0.24, t));
       col = mix(col, c2, smoothstep(0.22, 0.44, t));
@@ -513,7 +502,6 @@
       return col;
     }
 
-    // Vivid thermal ramp for arbitrary user colors
     vec3 customFireRamp(float t, vec3 base) {
       vec3 b = max(base, vec3(0.01));
       float maxC = max(b.r, max(b.g, b.b));
@@ -540,7 +528,6 @@
       return mix(cus, nat, isNatural);
     }
 
-    // Exposure-based brightness scaling supporting 0% .. 150%
     vec3 exposeAndToneMap(vec3 hdrCol, float brightness) {
       float b = clamp(brightness, 0.0, 1.5);
       if (b <= 0.0005) return vec3(0.0);
@@ -557,7 +544,6 @@
       return length(pa - ba * along);
     }
 
-    // Sculpted campfire firewood logs & pulsing ember bed (evaluated in simulation UV space)
     vec3 evalCampfireLogs(vec2 simUv, float fireHalfW, float baseY, float aspect, float time, float emberHeat) {
       vec2 p = vec2((simUv.x - 0.5) / fireHalfW, (simUv.y - baseY) / (fireHalfW * aspect));
 
@@ -578,7 +564,6 @@
       float d = min(min(d1, d2), min(d3, d4));
       float logAlpha = smoothstep(0.014, -0.008, d);
 
-      // Glowing oak coal bed nestled between and beneath logs
       float bedDist = length(vec2(p.x * 0.98, (p.y + 0.16) * 3.1));
       float bedNoise = fbm(vec2(p.x * 12.0, p.y * 19.0) + vec2(time * 0.04, -time * 0.03));
       float pulse = 0.78 + 0.22 * sin(time * 1.4 + p.x * 4.5 + bedNoise * 5.0);
@@ -594,12 +579,94 @@
     }
   `;
 
-  // 11. High-DPI Final Volumetric Fire Display Shader with Camera Distance Projection
+  // 11a. Physical HDR Light Emission Extraction (pure central fire + glowing embers ONLY!)
+  const LIGHT_EMIT_FRAG = `
+    precision highp float;
+    varying vec2 vUv;
+    uniform sampler2D uState;
+    uniform float uTime;
+    uniform float uAspect;
+    uniform float uFireHalfW;
+    uniform float uBaseY;
+    uniform float uCameraDist;
+    uniform float uAnchorY;
+    uniform vec3 uBaseColor;
+    uniform float uIsNatural;
+    uniform float uEmberHeat;
+    uniform float uEncodeScale;
+    ${NOISE_GLSL}
+    ${RENDER_HELPERS_GLSL}
+
+    void main() {
+      vec2 simUv = vec2(
+        (vUv.x - 0.5) * uCameraDist + 0.5,
+        (vUv.y - uAnchorY) * uCameraDist + uBaseY
+      );
+
+      vec3 emitted = vec3(0.0);
+
+      if (simUv.x >= 0.0 && simUv.x <= 1.0 && simUv.y >= 0.0 && simUv.y <= 1.0) {
+        vec4 st = texture2D(uState, simUv);
+        float edge = smoothstep(0.0, 0.03, simUv.x) * smoothstep(1.0, 0.97, simUv.x)
+                   * smoothstep(0.0, 0.02, simUv.y) * smoothstep(1.0, 0.95, simUv.y);
+        float temp = st.r * edge;
+        float fuel = st.g * edge;
+        float effectiveTemp = temp + fuel * 0.14 * smoothstep(0.18, 0.65, temp);
+
+        emitted += fireColor(effectiveTemp, uBaseColor, uIsNatural);
+      }
+
+      // Glowing coals & log fissures also emit real physical light
+      vec3 logInfo = evalCampfireLogs(simUv, uFireHalfW, uBaseY, uAspect, uTime, uEmberHeat);
+      emitted += fireColor(logInfo.y * 0.94, uBaseColor, uIsNatural) * 0.55;
+
+      // Pure emitted radiance (zero artificial circles!)
+      gl_FragColor = vec4(emitted * uEncodeScale, 1.0);
+    }
+  `;
+
+  // 11b. Separable 9-tap Gaussian Optical Scattering Pass (for multi-scale volumetric air/fog light)
+  const BLUR_FRAG = `
+    precision highp float;
+    varying vec2 vUv;
+    uniform sampler2D uTex;
+    uniform vec2 uDir;
+
+    void main() {
+      vec3 c = texture2D(uTex, vUv).rgb * 0.22702703;
+      vec2 o1 = uDir * 1.38461538;
+      vec2 o2 = uDir * 3.23076923;
+      vec2 o3 = uDir * 5.15;
+
+      // Clamped sampling with zero-border guard prevents bright streaks sticking to screen edge
+      vec2 uv1p = vUv + o1;
+      vec2 uv1m = vUv - o1;
+      vec2 uv2p = vUv + o2;
+      vec2 uv2m = vUv - o2;
+      vec2 uv3p = vUv + o3;
+      vec2 uv3m = vUv - o3;
+
+      if (uv1p.x >= 0.0 && uv1p.x <= 1.0 && uv1p.y >= 0.0 && uv1p.y <= 1.0) c += texture2D(uTex, uv1p).rgb * 0.245;
+      if (uv1m.x >= 0.0 && uv1m.x <= 1.0 && uv1m.y >= 0.0 && uv1m.y <= 1.0) c += texture2D(uTex, uv1m).rgb * 0.245;
+      if (uv2p.x >= 0.0 && uv2p.x <= 1.0 && uv2p.y >= 0.0 && uv2p.y <= 1.0) c += texture2D(uTex, uv2p).rgb * 0.105;
+      if (uv2m.x >= 0.0 && uv2m.x <= 1.0 && uv2m.y >= 0.0 && uv2m.y <= 1.0) c += texture2D(uTex, uv2m).rgb * 0.105;
+      if (uv3p.x >= 0.0 && uv3p.x <= 1.0 && uv3p.y >= 0.0 && uv3p.y <= 1.0) c += texture2D(uTex, uv3p).rgb * 0.0365;
+      if (uv3m.x >= 0.0 && uv3m.x <= 1.0 && uv3m.y >= 0.0 && uv3m.y <= 1.0) c += texture2D(uTex, uv3m).rgb * 0.0365;
+
+      gl_FragColor = vec4(c, 1.0);
+    }
+  `;
+
+  // 11c. High-DPI Final Composite: Pure Central Fire + Physically-Scattered Volumetric Air Fog
   const DISPLAY_FRAG = `
     precision highp float;
     varying vec2 vUv;
     uniform sampler2D uState;
     uniform sampler2D uVelocity;
+    uniform sampler2D uScatter0;
+    uniform sampler2D uScatter1;
+    uniform sampler2D uScatter2;
+    uniform sampler2D uScatter3;
     uniform vec2 uSimTexel;
     uniform float uTime;
     uniform float uAspect;
@@ -611,11 +678,10 @@
     uniform float uIsNatural;
     uniform float uBrightness;
     uniform float uEmberHeat;
-    uniform float uIntensity;
+    uniform float uDecodeScale;
     ${NOISE_GLSL}
     ${RENDER_HELPERS_GLSL}
 
-    // 4-tap Catmull-Rom smooth bicubic sampler (silky even at 0.25m close-up!)
     vec4 sampleBicubic(sampler2D tex, vec2 uv, vec2 texel) {
       if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
         return vec4(0.0);
@@ -639,7 +705,6 @@
       vec4 t01 = texture2D(tex, clamp(vec2(o0.x, o1.y), vec2(0.0), vec2(1.0)));
       vec4 t11 = texture2D(tex, clamp(vec2(o1.x, o1.y), vec2(0.0), vec2(1.0)));
 
-      // Smooth fade at simulation domain borders so distant camera never sees a hard box edge
       float edge = smoothstep(0.0, 0.03, uv.x) * smoothstep(1.0, 0.97, uv.x)
                  * smoothstep(0.0, 0.02, uv.y) * smoothstep(1.0, 0.95, uv.y);
 
@@ -650,7 +715,6 @@
     }
 
     void main() {
-      // Camera projection: map screen UV -> local campfire simulation UV
       vec2 simUv = vec2(
         (vUv.x - 0.5) * uCameraDist + 0.5,
         (vUv.y - uAnchorY) * uCameraDist + uBaseY
@@ -661,7 +725,6 @@
                ? texture2D(uVelocity, simUv).xy
                : vec2(0.0);
 
-      // High-frequency advected micro-shimmer keeps close-ups razor-sharp and lively
       float heatMask = smoothstep(0.05, 0.45, coarseSt.r + coarseSt.g * 0.4);
       vec2 shimmerUv = vec2(simUv.x * uAspect * 6.5, simUv.y * 6.5 - uTime * 5.0);
       vec2 microOffset = vec2(
@@ -674,27 +737,25 @@
       float fuel = st.g;
       float smoke = st.b;
 
-      // Crisp micro-flicker tongues along outer edges
       float detail = fbm(vec2(simUv.x * uAspect * 10.0, simUv.y * 9.5 - uTime * 6.2) - vel * 0.0014);
       float edgeSculpt = (detail - 0.49) * 0.24 * smoothstep(0.05, 0.50, temp);
       float effectiveTemp = max(0.0, temp + edgeSculpt);
       effectiveTemp += fuel * 0.15 * smoothstep(0.18, 0.65, temp);
 
-      // Ambient night firelight radiating seamlessly across the full viewport (attenuates gently with distance)
-      float fireCenterY = uAnchorY + (0.14 * (0.4 + 0.6 * min(uIntensity, 1.3))) / uCameraDist;
-      vec2 glowDelta = vec2((vUv.x - 0.5) * uAspect, (vUv.y - fireCenterY) * 0.88) * pow(uCameraDist, 0.55);
-      float glowDist = length(glowDelta);
-      float ambientGlow = exp(-glowDist * 3.0) * (0.08 + 0.13 * min(uIntensity, 1.4)) * (0.30 + 0.70 * uEmberHeat);
-      vec3 glowCol = fireColor(0.42, uBaseColor, uIsNatural) * ambientGlow;
+      // 4-scale physically scattered light derived strictly from the real emitted flame & embers
+      vec3 s0 = texture2D(uScatter0, vUv).rgb * uDecodeScale;
+      vec3 s1 = texture2D(uScatter1, vUv).rgb * uDecodeScale;
+      vec3 s2 = texture2D(uScatter2, vUv).rgb * uDecodeScale;
+      vec3 s3 = texture2D(uScatter3, vUv).rgb * uDecodeScale;
 
-      // Light wispy smoke catching warm underlight
-      float smokeVis = smoothstep(0.08, 0.85, smoke) * (1.0 - smoothstep(0.20, 0.58, effectiveTemp));
-      vec3 smokeCol = fireColor(0.24, uBaseColor, uIsNatural) * smokeVis * 0.06 * exp(-glowDist * 1.6);
+      // Subtle atmospheric night air / drifting fog density + actual rising fluid smoke
+      // Only illuminates where real photons from the flame actually reach!
+      float airMist = fbm(vec2(vUv.x * uAspect * 2.1 - uTime * 0.035, vUv.y * 2.1 - uTime * 0.075));
+      float smokeVis = smoothstep(0.04, 0.80, smoke) * (1.0 - smoothstep(0.18, 0.55, effectiveTemp));
+      float fogDensity = 0.72 + 0.48 * airMist + 1.45 * smokeVis;
 
-      // Warm ground reflection beneath the firewood logs
-      vec2 floorDelta = vec2((simUv.x - 0.5) / (uFireHalfW * 1.45), (simUv.y - (uBaseY - 0.032)) / 0.068);
-      float floorGlow = exp(-dot(floorDelta, floorDelta) * 1.50) * 0.24 * uEmberHeat;
-      vec3 floorCol = fireColor(0.35, uBaseColor, uIsNatural) * floorGlow;
+      // Near optical bloom + mid/far volumetric fog scattering
+      vec3 opticalScatter = s0 * 0.15 + s1 * 0.15 + (s2 * 0.15 + s3 * 0.13) * fogDensity;
 
       // Sculpted firewood logs & glowing coal embers
       vec3 logInfo = evalCampfireLogs(simUv, uFireHalfW, uBaseY, uAspect, uTime, uEmberHeat);
@@ -702,15 +763,17 @@
       float emberTemp = logInfo.y;
       float logShade = logInfo.z;
 
-      // Crisp luminous campfire flame emission
+      // Pure flame emission
       vec3 flameCol = fireColor(effectiveTemp, uBaseColor, uIsNatural);
       float flameOpacity = smoothstep(0.11, 0.42, effectiveTemp);
 
-      vec3 col = glowCol + smokeCol + floorCol;
+      // Start from pure night air illuminated ONLY by physical flame scattering (ZERO circular gradient!)
+      vec3 col = opticalScatter;
 
-      vec3 charcoalCol = vec3(0.014, 0.010, 0.008) * logShade
-                       + fireColor(0.32, uBaseColor, uIsNatural) * 0.035 * logShade * uEmberHeat;
-      vec3 emberCol = fireColor(emberTemp * 0.94, uBaseColor, uIsNatural) * 0.76;
+      // Charred wood logs reflect only the real nearby scattered firelight (s0 + s1)
+      vec3 logBounceLight = (s0 * 0.08 + s1 * 0.06) * logShade;
+      vec3 charcoalCol = vec3(0.008, 0.006, 0.005) * logShade + logBounceLight;
+      vec3 emberCol = fireColor(emberTemp * 0.94, uBaseColor, uIsNatural) * 0.78;
 
       col = mix(col, charcoalCol, logAlpha * (1.0 - flameOpacity * 0.88));
       col += emberCol;
@@ -722,7 +785,7 @@
     }
   `;
 
-  // Fallback Procedural Volumetric Fire Shader (supports camera distance & 1/f flicker too!)
+  // Fallback Procedural Fire (also zero fake circle — pure flame + inline multi-tap air scatter!)
   const FALLBACK_FIRE_FRAG = `
     precision highp float;
     varying vec2 vUv;
@@ -744,12 +807,7 @@
     ${NOISE_GLSL}
     ${RENDER_HELPERS_GLSL}
 
-    void main() {
-      vec2 simUv = vec2(
-        (vUv.x - 0.5) * uCameraDist + 0.5,
-        (vUv.y - uAnchorY) * uCameraDist + uBaseY
-      );
-
+    float evalFallbackTemp(vec2 simUv) {
       float nx = (simUv.x - 0.5) / uFireHalfW;
       float ny = max(0.0, simUv.y - uBaseY);
 
@@ -778,22 +836,39 @@
 
       float temp = heightDecay * exp(-radial * radial * 1.65) * (0.72 + 0.92 * nFine) * (0.48 + 0.92 * min(uIntensity, 1.4));
       temp *= smoothstep(uBaseY - 0.02, uBaseY + 0.035, simUv.y);
-      temp = max(0.0, temp - 0.12);
+      return max(0.0, temp - 0.12);
+    }
 
-      float fireCenterY = uAnchorY + (0.14 * min(uIntensity, 1.3)) / uCameraDist;
-      vec2 glowDelta = vec2((vUv.x - 0.5) * uAspect, (vUv.y - fireCenterY) * 0.88) * pow(uCameraDist, 0.55);
-      float glowDist = length(glowDelta);
-      vec3 glowCol = fireColor(0.42, uBaseColor, uIsNatural) * exp(-glowDist * 3.0) * (0.08 + 0.13 * min(uIntensity, 1.4)) * uEmberHeat;
+    void main() {
+      vec2 simUv = vec2(
+        (vUv.x - 0.5) * uCameraDist + 0.5,
+        (vUv.y - uAnchorY) * uCameraDist + uBaseY
+      );
+
+      float temp = evalFallbackTemp(simUv);
+
+      // Local multi-sample physical scatter from actual flame shape (no static circle)
+      float sc = 0.0;
+      sc += evalFallbackTemp(simUv + vec2( 0.06,  0.00)) * 0.14;
+      sc += evalFallbackTemp(simUv + vec2(-0.06,  0.00)) * 0.14;
+      sc += evalFallbackTemp(simUv + vec2( 0.00,  0.08)) * 0.14;
+      sc += evalFallbackTemp(simUv + vec2( 0.00, -0.08)) * 0.14;
+      sc += evalFallbackTemp(simUv + vec2( 0.14,  0.08)) * 0.09;
+      sc += evalFallbackTemp(simUv + vec2(-0.14,  0.08)) * 0.09;
+      sc += evalFallbackTemp(simUv + vec2( 0.14, -0.08)) * 0.09;
+      sc += evalFallbackTemp(simUv + vec2(-0.14, -0.08)) * 0.09;
+
+      float airMist = fbm(vec2(vUv.x * uAspect * 2.1 - uTime * 0.035, vUv.y * 2.1 - uTime * 0.075));
+      vec3 scatterCol = fireColor(sc * 0.72, uBaseColor, uIsNatural) * (0.28 + 0.18 * airMist);
 
       vec3 logInfo = evalCampfireLogs(simUv, uFireHalfW, uBaseY, uAspect, uTime, uEmberHeat);
       vec3 flameCol = fireColor(temp, uBaseColor, uIsNatural);
       float flameOpacity = smoothstep(0.11, 0.42, temp);
 
-      vec3 col = glowCol;
-      vec3 charcoalCol = vec3(0.014, 0.010, 0.008) * logInfo.z
-                       + fireColor(0.32, uBaseColor, uIsNatural) * 0.035 * logInfo.z * uEmberHeat;
+      vec3 col = scatterCol;
+      vec3 charcoalCol = vec3(0.008, 0.006, 0.005) * logInfo.z + scatterCol * 0.14 * logInfo.z;
       col = mix(col, charcoalCol, logInfo.x * (1.0 - flameOpacity * 0.88));
-      col += fireColor(logInfo.y * 0.94, uBaseColor, uIsNatural) * 0.76;
+      col += fireColor(logInfo.y * 0.94, uBaseColor, uIsNatural) * 0.78;
       col += flameCol;
 
       col = exposeAndToneMap(col, uBrightness);
@@ -802,7 +877,7 @@
     }
   `;
 
-  // 12. Additive Glowing Sparks / Embers Particle Shaders (with camera distance projection!)
+  // 12. Additive Glowing Sparks / Embers Particle Shaders
   const SPARK_VERT = `
     attribute vec2 aPos;
     attribute float aSize;
@@ -878,12 +953,12 @@
       this.useFluidSim = false;
       this.contextLost = false;
 
-      // User parameters (defaults calibrated to a cozy human-scale campfire!)
+      // User parameters
       this.baseColor = [1.0, 0.415, 0.078]; // #ff6a14
       this.isNaturalColor = 1.0;
       this.intensity = 0.55;         // 0.01 .. 1.50
-      this.timeScale = 1.0;          // 0.05 .. 8.00 (1.0 = snappy human campfire)
-      this.targetCameraDist = 1.25;  // 0.25 .. 4.00 (meters-like zoom factor)
+      this.timeScale = 1.0;          // 0.05 .. 8.00
+      this.targetCameraDist = 1.25;  // 0.25 .. 4.00
       this.cameraDist = 1.25;
       this.minBrightness = 0.35;     // 0.00 .. 1.50
       this.maxBrightness = 0.95;     // 0.01 .. 1.50
@@ -900,12 +975,15 @@
       this.simW = 148;
       this.simH = 296;
       this.fireHalfW = 0.32;
-      this.baseY = 0.075;
+      this.baseY = 0.085;
       this.anchorY = 0.14;
-      this.currentBrightness = 0.72;
+      this.currentBrightness = 0.95;
+      this.fuelSwing = 1.0;
+      this.jetVariance = 0.7;
+      this.delayedSurge = 0.5;
 
-      // Live 1/f pink noise generators (all advance proportionally to timeScale!)
-      this.brightnessPink = new PinkNoise1D(0.32, 7);
+      // 1/f pink noise streams (all physically drive the flame & air)
+      this.masterPink = new PinkNoise1D(0.32, 7);
       this.breezePink = new PinkNoise1D(0.24, 6);
       this.jetPinks = [
         new PinkNoise1D(0.42, 7),
@@ -926,6 +1004,10 @@
       this.sparkCount = 160;
       this.sparks = [];
       this.sparkData = new Float32Array(this.sparkCount * 5);
+
+      this.scatterFbos = null;
+      this.scatterW = 0;
+      this.scatterH = 0;
 
       this._initSparks();
       this._initWebGL();
@@ -990,6 +1072,8 @@
           advect: this._createProgram(FULLSCREEN_VERT, ADVECT_FRAG),
           maccormack: this._createProgram(FULLSCREEN_VERT, MACCORMACK_FRAG),
           combustion: this._createProgram(FULLSCREEN_VERT, COMBUSTION_FRAG),
+          lightEmit: this._createProgram(FULLSCREEN_VERT, LIGHT_EMIT_FRAG),
+          blur: this._createProgram(FULLSCREEN_VERT, BLUR_FRAG),
           display: this._createProgram(FULLSCREEN_VERT, DISPLAY_FRAG),
           sparks: this._createProgram(SPARK_VERT, SPARK_FRAG),
         };
@@ -1157,6 +1241,16 @@
       this.fbos = null;
     }
 
+    _destroyScatterFBOs() {
+      const gl = this.gl;
+      if (!gl || !this.scatterFbos) return;
+      for (const lvl of this.scatterFbos) {
+        lvl.a && (gl.deleteFramebuffer(lvl.a.fbo), gl.deleteTexture(lvl.a.tex));
+        lvl.b && (gl.deleteFramebuffer(lvl.b.fbo), gl.deleteTexture(lvl.b.tex));
+      }
+      this.scatterFbos = null;
+    }
+
     _initFBOs() {
       this._destroyFBOs();
       if (!this.useFluidSim || !this.gl) return;
@@ -1173,12 +1267,54 @@
       this._warmupFluid();
     }
 
+    // 4-level physical light-scattering pyramid (1/4, 1/8, 1/16, 1/32 viewport res)
+    _initScatterFBOs() {
+      this._destroyScatterFBOs();
+      if (!this.useFluidSim || !this.gl) return;
+
+      const baseW = Math.min(260, Math.max(64, Math.round(this.width / 4)));
+      const baseH = Math.min(480, Math.max(64, Math.round(this.height / 4)));
+      this.scatterW = baseW;
+      this.scatterH = baseH;
+
+      this.scatterFbos = [];
+      let w = baseW;
+      let h = baseH;
+      for (let i = 0; i < 4; i++) {
+        this.scatterFbos.push({
+          a: this._createFBO(w, h),
+          b: this._createFBO(w, h),
+        });
+        w = Math.max(12, Math.round(w / 2));
+        h = Math.max(12, Math.round(h / 2));
+      }
+    }
+
     _stepPinkNoises(simDt) {
       for (let i = 0; i < 5; i++) {
         this.jetVals[i] = this.jetPinks[i].step(simDt);
       }
       this.breezeVal = (this.breezePink.step(simDt) - 0.5) * 2.0;
-      this.brightnessPink.step(simDt);
+      this.masterPink.step(simDt);
+
+      // Compute physical 1/f surge signal in [0, 1]
+      const raw = (this.masterPink.value - 0.24) / 0.52;
+      const clamped = Math.max(0.0, Math.min(1.0, raw));
+      const surge = clamped * clamped * (3.0 - 2.0 * clamped);
+
+      // Spread between minBrightness and maxBrightness physically controls the dynamic swing
+      // of wood-gas pyrolysis & ember pulsing (zero artificial background/camera gain pumping!)
+      const spread = Math.max(0.0, this.maxBrightness - this.minBrightness);
+      const normSpread = Math.min(1.0, spread / Math.max(0.08, this.maxBrightness));
+
+      // When min ~= max: steady combustion (~1.0); when min << max: deep calm lulls to bright flares
+      const floorRatio = 1.0 - 0.68 * normSpread;
+      const peakRatio = 1.0 + 0.34 * normSpread;
+      this.fuelSwing = floorRatio + (peakRatio - floorRatio) * surge;
+      this.jetVariance = 0.25 + 0.75 * normSpread;
+
+      // Track physical combustion surge gently for coal/ember glow coupling
+      this.delayedSurge += (surge - this.delayedSurge) * Math.min(1.0, simDt * 4.5);
     }
 
     _warmupFluid() {
@@ -1195,7 +1331,6 @@
     }
 
     _computeAnchorY(dist) {
-      // Smooth framing: close-up fills from very bottom, distant hearth sits calmly in lower-middle night
       const t = Math.max(0.0, Math.min(1.0, (dist - 0.30) / 3.40));
       return 0.045 + 0.245 * Math.pow(t, 0.72);
     }
@@ -1214,7 +1349,6 @@
       this.canvas.width = this.width;
       this.canvas.height = this.height;
 
-      // Human-scale campfire width in simulation domain
       this.fireHalfW = Math.min(0.35, 0.30 / Math.max(this.aspect, 0.45));
       this.baseY = 0.085;
       this.anchorY = this._computeAnchorY(this.cameraDist);
@@ -1232,6 +1366,12 @@
         this.simW = nextW;
         this.simH = nextH;
         this._initFBOs();
+      }
+
+      const targetScW = Math.min(260, Math.max(64, Math.round(this.width / 4)));
+      const targetScH = Math.min(480, Math.max(64, Math.round(this.height / 4)));
+      if (!this.scatterFbos || Math.abs(targetScW - this.scatterW) > 8 || Math.abs(targetScH - this.scatterH) > 8) {
+        this._initScatterFBOs();
       }
     }
 
@@ -1271,7 +1411,6 @@
       this.fadeBrightnessMul = remain <= 0.0001 ? 0.0 : Math.pow(remain, 1.15);
     }
 
-    // Convert viewport normalized coords (0..1, bottom-up) into campfire simulation coords
     screenToSimUv(screenX, screenY) {
       return [
         (screenX - 0.5) * this.cameraDist + 0.5,
@@ -1368,16 +1507,10 @@
       }
     }
 
-    // --- 1/f Pink-Noise Brightness Envelope bounded by [minBrightness, maxBrightness] ---
-
-    _computeBrightnessEnvelope(effInt) {
-      // Stretch 1/f pink noise smoothly across [0, 1] so natural campfire breathing uses the full range
-      const p = this.brightnessPink.value;
-      const expanded = Math.max(0.0, Math.min(1.0, (p - 0.24) / 0.52));
-      const smooth = expanded * expanded * (3.0 - 2.0 * expanded);
-      const organic = Math.max(0.0, Math.min(1.0, smooth * 0.92 + 0.08 * Math.min(effInt, 1.0)));
-      const ranged = this.minBrightness + (this.maxBrightness - this.minBrightness) * organic;
-      return ranged * this.fadeBrightnessMul;
+    // Steady physical camera exposure ceiling (no fake oscillating multiplier!)
+    // All flickering light comes purely from the central simulated flame & its physical air scatter.
+    _computeCameraExposure() {
+      return this.maxBrightness * this.fadeBrightnessMul;
     }
 
     // --- GPU Draw Helpers ---
@@ -1418,21 +1551,20 @@
 
       const realDt = Math.min(Math.max(rawDt, 0.001), 0.033);
 
-      // Smooth cinematic camera dolly interpolation
       this.cameraDist += (this.targetCameraDist - this.cameraDist) * Math.min(1.0, realDt * 12.0);
       this.anchorY = this._computeAnchorY(this.cameraDist);
 
-      // Base physical clock tuned 1.65x brisker for human-scale campfire dynamics, scaled by user timeScale
       const totalSimDt = realDt * 1.65 * this.timeScale;
 
       const effInt = this.intensity * this.fadeIntensityMul;
-      const emberHeat = (0.30 + 0.70 * Math.min(this.intensity, 1.25)) * this.fadeEmberMul;
-
-      // Advance 1/f pink noise & compute brightness
       this._stepPinkNoises(totalSimDt);
-      const targetBright = this._computeBrightnessEnvelope(effInt);
-      const brightLerp = Math.min(1.0, realDt * (10.0 + 12.0 * Math.min(this.timeScale, 3.0)));
-      this.currentBrightness += (targetBright - this.currentBrightness) * brightLerp;
+      const spread = Math.max(0.0, this.maxBrightness - this.minBrightness);
+      const normSpread = Math.min(1.0, spread / Math.max(0.08, this.maxBrightness));
+      const emberMod = 1.0 + (this.delayedSurge - 0.5) * 0.42 * normSpread;
+      const emberHeat = (0.30 + 0.70 * Math.min(this.intensity, 1.25)) * emberMod * this.fadeEmberMul;
+
+      const targetBright = this._computeCameraExposure();
+      this.currentBrightness += (targetBright - this.currentBrightness) * Math.min(1.0, realDt * 12.0);
 
       if (this.fadeBrightnessMul <= 0.0001 && this.currentBrightness < 0.001) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -1444,8 +1576,7 @@
 
       gl.disable(gl.BLEND);
 
-      if (this.useFluidSim && this.fbos) {
-        // Adaptive substepping keeps PDE solver rock-solid from 0.05x slow-mo up to 8.0x speed!
+      if (this.useFluidSim && this.fbos && this.scatterFbos) {
         const maxSubDt = 0.028;
         const substeps = Math.min(6, Math.max(1, Math.ceil(totalSimDt / maxSubDt)));
         const subDt = Math.min(maxSubDt, totalSimDt / substeps);
@@ -1456,7 +1587,10 @@
           if (s > 0) this._stepPinkNoises(subDt);
           this._stepFluid(subDt, effInt, jacobiIters);
         }
-        this._renderFluidDisplay(effInt, emberHeat);
+
+        // Compute multi-scale physical light scattering strictly from actual flame emission
+        this._computeOpticalScatter(emberHeat);
+        this._renderFluidDisplay(emberHeat);
       } else {
         this.time += totalSimDt;
         this._renderFallback(effInt, emberHeat);
@@ -1477,12 +1611,11 @@
       const ty = 1.0 / this.simH;
 
       const clampedInt = Math.min(effInt, 1.5);
-      // Human-scale campfire balance: brisk lift, agile small eddies, crisp cooling
       const buoyancy = this.simH * (0.48 + 0.56 * clampedInt);
       const curlStrength = 22.0 + 24.0 * Math.min(clampedInt, 1.3);
       const cooling = Math.max(0.72, 2.18 - 0.86 * clampedInt);
 
-      // 1. Emit fuel & heat into state (modulated by 5 live 1/f pink-noise streams!)
+      // 1. Emit fuel & heat into state
       this._bindQuad(p.emitState);
       this._bindTex(0, f.state.read.tex, p.emitState.uniforms.uState);
       gl.uniform1f(p.emitState.uniforms.uTime, this.time);
@@ -1498,6 +1631,8 @@
         this.jetVals[4]
       );
       gl.uniform1f(p.emitState.uniforms.uJetCenter, this.jetVals[2]);
+      gl.uniform1f(p.emitState.uniforms.uFuelSwing, this.fuelSwing);
+      gl.uniform1f(p.emitState.uniforms.uJetVariance, this.jetVariance);
       gl.uniform2f(p.emitState.uniforms.uTouchPos, this.touchPos[0], this.touchPos[1]);
       gl.uniform2f(p.emitState.uniforms.uTouchVel, this.touchVel[0], this.touchVel[1]);
       gl.uniform1f(p.emitState.uniforms.uTouchActive, this.touchActive ? 1.0 : 0.0);
@@ -1599,7 +1734,7 @@
       this._blit(f.state.write);
       f.state.swap();
 
-      // 10. Combustion & Short-Timescale Radiative Cooling
+      // 10. Combustion & Radiative Cooling
       this._bindQuad(p.combustion);
       this._bindTex(0, f.state.read.tex, p.combustion.uniforms.uState);
       gl.uniform1f(p.combustion.uniforms.uDt, dt);
@@ -1608,14 +1743,59 @@
       f.state.swap();
     }
 
-    _renderFluidDisplay(effInt, emberHeat) {
+    // Physically scatter the actual emitted flame & ember radiance through 4 optical scales
+    _computeOpticalScatter(emberHeat) {
+      const gl = this.gl;
+      const p = this.programs;
+      const sc = this.scatterFbos;
+
+      // 1. Extract pure HDR emitted light from the simulated fire & coals into Level 0
+      this._bindQuad(p.lightEmit);
+      this._bindTex(0, this.fbos.state.read.tex, p.lightEmit.uniforms.uState);
+      gl.uniform1f(p.lightEmit.uniforms.uTime, this.time);
+      gl.uniform1f(p.lightEmit.uniforms.uAspect, this.aspect);
+      gl.uniform1f(p.lightEmit.uniforms.uFireHalfW, this.fireHalfW);
+      gl.uniform1f(p.lightEmit.uniforms.uBaseY, this.baseY);
+      gl.uniform1f(p.lightEmit.uniforms.uCameraDist, this.cameraDist);
+      gl.uniform1f(p.lightEmit.uniforms.uAnchorY, this.anchorY);
+      gl.uniform3f(p.lightEmit.uniforms.uBaseColor, this.baseColor[0], this.baseColor[1], this.baseColor[2]);
+      gl.uniform1f(p.lightEmit.uniforms.uIsNatural, this.isNaturalColor);
+      gl.uniform1f(p.lightEmit.uniforms.uEmberHeat, emberHeat);
+      gl.uniform1f(p.lightEmit.uniforms.uEncodeScale, 1.0);
+      this._blit(sc[0].a);
+
+      // 2. Separable Gaussian cascade across 4 physical scales (near bloom -> mid haze -> wide night fog)
+      this._bindQuad(p.blur);
+      for (let i = 0; i < 4; i++) {
+        const cur = sc[i];
+        const srcTex = i === 0 ? cur.a.tex : sc[i - 1].a.tex;
+        const spread = i === 0 ? 1.2 : (i === 1 ? 1.45 : 1.7);
+
+        // Horizontal blur into cur.b
+        this._bindTex(0, srcTex, p.blur.uniforms.uTex);
+        gl.uniform2f(p.blur.uniforms.uDir, (1.0 / cur.a.width) * spread, 0.0);
+        this._blit(cur.b);
+
+        // Vertical blur into cur.a
+        this._bindTex(0, cur.b.tex, p.blur.uniforms.uTex);
+        gl.uniform2f(p.blur.uniforms.uDir, 0.0, (1.0 / cur.a.height) * spread);
+        this._blit(cur.a);
+      }
+    }
+
+    _renderFluidDisplay(emberHeat) {
       const gl = this.gl;
       const p = this.programs.display;
       const f = this.fbos;
+      const sc = this.scatterFbos;
 
       this._bindQuad(p);
       this._bindTex(0, f.state.read.tex, p.uniforms.uState);
       this._bindTex(1, f.velocity.read.tex, p.uniforms.uVelocity);
+      this._bindTex(2, sc[0].a.tex, p.uniforms.uScatter0);
+      this._bindTex(3, sc[1].a.tex, p.uniforms.uScatter1);
+      this._bindTex(4, sc[2].a.tex, p.uniforms.uScatter2);
+      this._bindTex(5, sc[3].a.tex, p.uniforms.uScatter3);
       gl.uniform2f(p.uniforms.uSimTexel, 1.0 / this.simW, 1.0 / this.simH);
       gl.uniform1f(p.uniforms.uTime, this.time);
       gl.uniform1f(p.uniforms.uAspect, this.aspect);
@@ -1627,7 +1807,7 @@
       gl.uniform1f(p.uniforms.uIsNatural, this.isNaturalColor);
       gl.uniform1f(p.uniforms.uBrightness, this.currentBrightness);
       gl.uniform1f(p.uniforms.uEmberHeat, emberHeat);
-      gl.uniform1f(p.uniforms.uIntensity, effInt);
+      gl.uniform1f(p.uniforms.uDecodeScale, 1.0);
       this._blit(null);
     }
 
