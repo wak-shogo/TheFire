@@ -17,6 +17,8 @@
     maxBrightness: 95,
     minBrightness: 35,
     fadeoutMinutes: 0,
+    soundEnabled: true,
+    soundVolume: 72,
   };
 
   // DOM Elements
@@ -49,6 +51,14 @@
   const fadeRemaining = document.getElementById('fadeRemaining');
   const relightBtn = document.getElementById('relightBtn');
   const resetBtn = document.getElementById('resetBtn');
+
+  const soundToggle = document.getElementById('soundToggle');
+  const soundVolumeRange = document.getElementById('soundVolumeRange');
+  const soundVolumeValue = document.getElementById('soundVolumeValue');
+  const micToggle = document.getElementById('micToggle');
+  const breathMeterWrap = document.getElementById('breathMeterWrap');
+  const breathMeterBar = document.getElementById('breathMeterBar');
+  const micError = document.getElementById('micError');
 
   // Logarithmic slider mapping helpers (0..1000 <-> [min..max])
   function logSliderToValue(pos, min, max) {
@@ -96,8 +106,13 @@
   let isExtinguished = false;
   let lastCountdownLabel = '';
 
-  // Initialize WebGL Simulation
+  // Initialize WebGL Simulation & Procedural Audio Engine
   const sim = new window.FireSimulation(canvas);
+  const audio = new window.FireAudioEngine({
+    onCrackle(strength) {
+      sim.popSparks(strength);
+    },
+  });
 
   function loadSettings() {
     try {
@@ -113,6 +128,8 @@
         maxBrightness: clampInt(parsed.maxBrightness, 1, 150, DEFAULTS.maxBrightness),
         minBrightness: clampInt(parsed.minBrightness, 0, 150, DEFAULTS.minBrightness),
         fadeoutMinutes: clampInt(parsed.fadeoutMinutes, 0, 180, DEFAULTS.fadeoutMinutes),
+        soundEnabled: typeof parsed.soundEnabled === 'boolean' ? parsed.soundEnabled : DEFAULTS.soundEnabled,
+        soundVolume: clampInt(parsed.soundVolume, 0, 100, DEFAULTS.soundVolume),
       };
     } catch {
       return { ...DEFAULTS };
@@ -211,6 +228,16 @@
     for (const chip of presetChips) {
       chip.classList.toggle('active', Number(chip.dataset.minutes) === settings.fadeoutMinutes);
     }
+
+    // Sound controls
+    soundToggle.checked = settings.soundEnabled;
+    soundVolumeRange.value = String(settings.soundVolume);
+    soundVolumeValue.textContent = settings.soundEnabled ? `${settings.soundVolume}%` : 'OFF';
+    soundVolumeRange.classList.toggle('is-disabled', !settings.soundEnabled);
+    updateSliderFill(soundVolumeRange);
+
+    audio.setEnabled(settings.soundEnabled);
+    audio.setVolume(settings.soundVolume / 100);
 
     // Update simulation parameters
     sim.setColor(settings.color);
@@ -437,10 +464,68 @@
     }
   });
 
+  // Sound toggle & volume
+  soundToggle.addEventListener('change', (e) => {
+    settings.soundEnabled = e.target.checked;
+    applySettings();
+    if (settings.soundEnabled) {
+      audio.unlock();
+    }
+  });
+
+  soundVolumeRange.addEventListener('input', (e) => {
+    settings.soundVolume = Number(e.target.value);
+    if (!settings.soundEnabled && settings.soundVolume > 0) {
+      settings.soundEnabled = true;
+    }
+    applySettings();
+    if (settings.soundEnabled) {
+      audio.unlock();
+    }
+  });
+
+  // Microphone breath interaction toggle
+  micToggle.addEventListener('change', async (e) => {
+    micError.hidden = true;
+    if (e.target.checked) {
+      const res = await audio.enableMicrophone();
+      if (!res.ok) {
+        micToggle.checked = false;
+        breathMeterWrap.hidden = true;
+        micError.textContent = res.reason || 'マイクを利用できません';
+        micError.hidden = false;
+      } else {
+        breathMeterWrap.hidden = false;
+      }
+    } else {
+      audio.disableMicrophone();
+      sim.setBreath(0, 0);
+      breathMeterWrap.hidden = true;
+      breathMeterBar.style.width = '0%';
+    }
+  });
+
   resetBtn.addEventListener('click', () => {
     settings = { ...DEFAULTS };
+    if (audio.micEnabled) {
+      audio.disableMicrophone();
+      sim.setBreath(0, 0);
+      micToggle.checked = false;
+      breathMeterWrap.hidden = true;
+      breathMeterBar.style.width = '0%';
+    }
+    micError.hidden = true;
     applySettings({ restartFade: true });
   });
+
+  // Smoothly unlock Web Audio on first user interaction (mobile Safari / Chrome requirement)
+  function unlockAudioOnGesture() {
+    if (settings.soundEnabled) {
+      audio.unlock();
+    }
+  }
+  window.addEventListener('pointerdown', unlockAudioOnGesture, { passive: true });
+  window.addEventListener('keydown', unlockAudioOnGesture, { passive: true });
 
   // --- Interactive Touch Stirring + Two-Finger Pinch Zoom (Camera Distance) + Wheel Zoom ---
 
@@ -565,11 +650,18 @@
   let lastFrameMs = performance.now();
 
   function loop(nowMs) {
-    const dt = (nowMs - lastFrameMs) / 1000;
+    const dt = Math.min(Math.max((nowMs - lastFrameMs) / 1000, 0.001), 0.05);
     lastFrameMs = nowMs;
 
     updateFadeTimer(nowMs);
     sim.stepAndRender(dt);
+
+    const breath = audio.update(dt, sim.getAudioState());
+    sim.setBreath(breath.level, breath.peak);
+
+    if (audio.micEnabled && menuOpen) {
+      breathMeterBar.style.width = `${Math.min(100, Math.round(breath.level * 100))}%`;
+    }
 
     requestAnimationFrame(loop);
   }

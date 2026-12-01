@@ -127,6 +127,36 @@
           <button id="relightBtn" class="text-btn" type="button">再点火</button>
         </div>
       </div>
+
+      <!-- 焚き火の音 -->
+      <div class="control-group">
+        <div class="control-label control-label-toggle">
+          <label for="soundToggle">焚き火の音</label>
+          <div class="toggle-group">
+            <output id="soundVolumeValue" class="control-value" for="soundVolumeRange">72%</output>
+            <label class="switch">
+              <input id="soundToggle" type="checkbox" checked aria-label="焚き火の音">
+              <span class="switch-track"></span>
+            </label>
+          </div>
+        </div>
+        <input id="soundVolumeRange" class="slider" type="range" min="0" max="100" step="1" value="72">
+      </div>
+
+      <!-- 息を吹きかける（マイク） -->
+      <div class="control-group">
+        <div class="control-label control-label-toggle">
+          <label for="micToggle">息を吹きかける（マイク）</label>
+          <label class="switch">
+            <input id="micToggle" type="checkbox" aria-label="息を吹きかける（マイク）">
+            <span class="switch-track"></span>
+          </label>
+        </div>
+        <div id="breathMeterWrap" class="breath-meter-wrap" hidden>
+          <div id="breathMeterBar" class="breath-meter-bar"></div>
+        </div>
+        <p id="micError" class="mic-error" hidden></p>
+      </div>
     </div>
 
     <div class="drawer-footer">
@@ -135,6 +165,7 @@
   </aside>
 
   <script src="fire-sim.js"></script>
+  <script src="fire-audio.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

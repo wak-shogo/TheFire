@@ -202,6 +202,7 @@
     uniform float uFireHalfW;
     uniform float uBaseY;
     uniform float uBreeze;
+    uniform float uBreathTurb;
     uniform vec2 uTouchPos;
     uniform vec2 uTouchVel;
     uniform float uTouchActive;
@@ -225,10 +226,13 @@
 
       float heightFactor = smoothstep(uBaseY, 0.65, vUv.y);
       float lateralNoise = (vnoise(vec2(vUv.x * 8.5, vUv.y * 9.5 - uTime * 4.2)) - 0.5) * 2.0;
-      vel.x += (uBreeze * 0.52 * heightFactor + lateralNoise * 0.68 * (0.16 + temp)) * uBuoyancy * uDt;
+      float breathEddy = (vnoise(vec2(vUv.x * 13.0 + uTime * 3.1, vUv.y * 11.0 - uTime * 8.5)) - 0.5) * 2.0;
+      float breathLateral = (sin(uTime * 7.5) * 0.45 + breathEddy * 1.35) * uBreathTurb;
+      vel.x += (uBreeze * 0.52 * heightFactor + lateralNoise * (0.68 + 0.95 * uBreathTurb) * (0.16 + temp) + breathLateral * (0.28 + temp)) * uBuoyancy * uDt;
 
-      float corePush = exp(-nx * nx * 3.0) * smoothstep(uBaseY + 0.10, uBaseY, vUv.y) * smoothstep(uBaseY - 0.025, uBaseY + 0.01, vUv.y);
-      vel.y += corePush * uBuoyancy * 0.48 * min(uIntensity, 1.35) * uDt;
+      // Blowing breath also fans turbulent upward lift directly off the hot coal bed
+      float corePush = exp(-nx * nx * 3.0) * smoothstep(uBaseY + 0.14, uBaseY, vUv.y) * smoothstep(uBaseY - 0.025, uBaseY + 0.01, vUv.y);
+      vel.y += corePush * uBuoyancy * (0.48 * min(uIntensity, 1.35) + 0.72 * uBreathTurb) * uDt;
 
       if (uTouchActive > 0.5) {
         vec2 diff = vUv - uTouchPos;
@@ -995,6 +999,14 @@
       this.jetVals = [0.5, 0.5, 0.5, 0.5, 0.5];
       this.breezeVal = 0.0;
 
+      // Breath interaction state (oxygen boost lingers warmly; wind gust is immediate)
+      this.breathInputLevel = 0.0;
+      this.breathInputPeak = 0.0;
+      this.breathWind = 0.0;
+      this.breathOxygen = 0.0;
+      this.lastEmberHeat = 0.55;
+      this.lastEffInt = 0.55;
+
       // Touch interaction state
       this.touchActive = false;
       this.touchPos = [0.5, 0.25];
@@ -1432,6 +1444,43 @@
       }
     }
 
+    setBreath(level, peak) {
+      this.breathInputLevel = Math.max(0.0, Math.min(1.0, level || 0));
+      this.breathInputPeak = Math.max(0.0, Math.min(1.0, peak || 0));
+    }
+
+    // Pop 1-3 bright sparks directly out of the glowing coal bed (synchronized with crackle audio!)
+    popSparks(strength = 0.7) {
+      if (this.fadeBrightnessMul <= 0.02) return;
+      const count = strength > 0.8 ? 3 : (strength > 0.5 ? 2 : 1);
+      let spawned = 0;
+      for (let i = 0; i < this.sparkCount && spawned < count; i++) {
+        const s = this.sparks[i];
+        if (s.life >= 0.75 || i >= this.sparkCount - 12) {
+          const fresh = this._spawnSpark(false);
+          fresh.vx = (Math.random() - 0.5) * (0.24 + 0.22 * strength);
+          fresh.vy = (0.34 + Math.random() * 0.36) * (0.75 + 0.55 * strength);
+          fresh.size = 2.2 + Math.random() * 2.6 * strength;
+          fresh.maxLife = 0.9 + Math.random() * 1.4;
+          this.sparks[i] = fresh;
+          spawned++;
+        }
+      }
+    }
+
+    getAudioState() {
+      return {
+        intensity: this.lastEffInt,
+        emberHeat: this.lastEmberHeat,
+        surge: this.delayedSurge,
+        breeze: this.breezeVal + this.breathWind * 0.9,
+        timeScale: this.timeScale,
+        cameraDist: this.cameraDist,
+        fadeMul: this.fadeBrightnessMul,
+        breathBoost: this.breathOxygen,
+      };
+    }
+
     // --- Sparks / Embers Particle Physics ---
 
     _initSparks() {
@@ -1460,7 +1509,7 @@
     }
 
     _updateSparks(simDt, effInt) {
-      const normInt = Math.min(1.0, effInt / 1.1);
+      const normInt = Math.min(1.0, (effInt + this.breathOxygen * 0.45) / 1.1);
       const activeTarget = Math.floor(this.sparkCount * (0.14 + 0.86 * normInt));
       const breeze = this.breezeVal * 0.11;
 
@@ -1475,9 +1524,10 @@
             s.life = 1.0;
           }
         } else {
-          const turbX = Math.sin(this.time * s.wobble + s.phase + s.y * 14.0) * 0.12;
+          const gustAmp = 0.12 + 0.28 * this.breathWind;
+          const turbX = Math.sin(this.time * s.wobble + s.phase + s.y * 14.0) * gustAmp;
           s.vx += (breeze + turbX - s.vx * 1.7) * simDt;
-          s.vy += ((0.20 + 0.24 * Math.min(effInt, 1.3)) - s.vy * 0.9) * simDt;
+          s.vy += ((0.20 + 0.24 * Math.min(effInt, 1.3) + 0.34 * this.breathWind) - s.vy * 0.9) * simDt;
 
           if (this.touchActive) {
             const dx = (s.x - this.touchPos[0]) * this.aspect;
@@ -1554,14 +1604,27 @@
       this.cameraDist += (this.targetCameraDist - this.cameraDist) * Math.min(1.0, realDt * 12.0);
       this.anchorY = this._computeAnchorY(this.cameraDist);
 
-      const totalSimDt = realDt * 1.65 * this.timeScale;
+      // Physical breath response:
+      // - breathWind responds immediately to blowing air (turbulent swirling & flicker)
+      // - breathOxygen surges rapidly & lingers warmly ~1.8s like blowing oxygen onto real coals!
+      const windRate = this.breathInputPeak > this.breathWind ? 18.0 : 5.2;
+      this.breathWind += (this.breathInputPeak - this.breathWind) * Math.min(1.0, realDt * windRate);
 
-      const effInt = this.intensity * this.fadeIntensityMul;
+      const oxyTarget = Math.min(1.0, this.breathInputLevel * 1.25);
+      const oxyRate = oxyTarget > this.breathOxygen ? 6.5 : 0.72;
+      this.breathOxygen += (oxyTarget - this.breathOxygen) * Math.min(1.0, realDt * oxyRate);
+
+      const totalSimDt = realDt * 1.65 * this.timeScale * (1.0 + 0.42 * this.breathWind);
+
+      const effInt = Math.min(1.65, (this.intensity + this.breathOxygen * 0.68) * this.fadeIntensityMul);
       this._stepPinkNoises(totalSimDt);
       const spread = Math.max(0.0, this.maxBrightness - this.minBrightness);
       const normSpread = Math.min(1.0, spread / Math.max(0.08, this.maxBrightness));
       const emberMod = 1.0 + (this.delayedSurge - 0.5) * 0.42 * normSpread;
-      const emberHeat = (0.30 + 0.70 * Math.min(this.intensity, 1.25)) * emberMod * this.fadeEmberMul;
+      const emberHeat = ((0.30 + 0.70 * Math.min(this.intensity, 1.25)) * emberMod + this.breathOxygen * 0.85) * this.fadeEmberMul;
+
+      this.lastEffInt = effInt;
+      this.lastEmberHeat = emberHeat;
 
       const targetBright = this._computeCameraExposure();
       this.currentBrightness += (targetBright - this.currentBrightness) * Math.min(1.0, realDt * 12.0);
@@ -1610,10 +1673,10 @@
       const tx = 1.0 / this.simW;
       const ty = 1.0 / this.simH;
 
-      const clampedInt = Math.min(effInt, 1.5);
-      const buoyancy = this.simH * (0.48 + 0.56 * clampedInt);
-      const curlStrength = 22.0 + 24.0 * Math.min(clampedInt, 1.3);
-      const cooling = Math.max(0.72, 2.18 - 0.86 * clampedInt);
+      const clampedInt = Math.min(effInt, 1.65);
+      const buoyancy = this.simH * (0.48 + 0.56 * clampedInt + 0.24 * this.breathWind);
+      const curlStrength = 22.0 + 24.0 * Math.min(clampedInt, 1.35) + 28.0 * this.breathWind;
+      const cooling = Math.max(0.68, 2.18 - 0.86 * clampedInt);
 
       // 1. Emit fuel & heat into state
       this._bindQuad(p.emitState);
@@ -1651,6 +1714,7 @@
       gl.uniform1f(p.buoyancy.uniforms.uFireHalfW, this.fireHalfW);
       gl.uniform1f(p.buoyancy.uniforms.uBaseY, this.baseY);
       gl.uniform1f(p.buoyancy.uniforms.uBreeze, this.breezeVal);
+      gl.uniform1f(p.buoyancy.uniforms.uBreathTurb, this.breathWind);
       gl.uniform2f(p.buoyancy.uniforms.uTouchPos, this.touchPos[0], this.touchPos[1]);
       gl.uniform2f(p.buoyancy.uniforms.uTouchVel, this.touchVel[0], this.touchVel[1]);
       gl.uniform1f(p.buoyancy.uniforms.uTouchActive, this.touchActive ? 1.0 : 0.0);
